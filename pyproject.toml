@@ -7,25 +7,22 @@ authors = [
 ]
 readme = "README.md"
 description = "CSSlib is an open-source code for building configuration search space (CSS) of disordered crystals, loading of the CSS dataset obtained, local/remote MPI or SLURM calculations and data visualization."
-requires-python = ">=3.10, <3.14"
+requires-python = ">=3.11, <3.15"
 classifiers = [
     "Programming Language :: Python :: 3",
     "Operating System :: OS Independent",
 ]
 dependencies = [
-    "jupyter >=1.0.0, <= 1.1.1",
-    "matplotlib >=3.10.7, <= 3.10.8",
-    "numpy >=1.26.4, <= 2.4.2",
+    "joblib >=1.4, <2",
+    "matplotlib >=3.10.7, <4",
+    "networkx >=3.4.2, <4",
+    "numpy >=1.26.4, <3",
     "pandas >=2.3.2, < 3.0",
-    "paramiko >= 4.0.0",
-    "plotly >=6.3.1, <= 6.5.2",
-    "pydantic >=2.12.5",
-    "pymatgen ==2025.6.14",
-    "pymatgen-analysis-defects ==2025.1.18",
-    "scipy >=1.15.3, <1.17.1",
-    "scp >= 0.15.0",
-    "tqdm >=4.67.1, <= 4.67.3",
-    "networkx >=3.4.2, <= 3.6.1",
+    "paramiko >=4.0.0, <5",
+    "pydantic >=2.12.5, <3",
+    "pymatgen-core >=2026.7.16",
+    "scp >=0.15.0, <1",
+    "tqdm >=4.67.1, <5",
 ]
 
 [build-system]
@@ -35,6 +32,11 @@ build-backend = "setuptools.build_meta"
 [project.optional-dependencies]
 agent = [
     "mcp>=1.27,<2",
+]
+tutorial = [
+    "graphviz>=0.21,<1",
+    "ipykernel>=7,<8",
+    "jupyterlab>=4.5,<5",
 ]
 
 [project.scripts]

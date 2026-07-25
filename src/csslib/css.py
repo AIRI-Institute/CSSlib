@@ -19,7 +19,6 @@ from csslib.config import Config
 from csslib.exceptions import catch_config_errors, ConfigurationNotFoundError, ConfigurationError, ResultsFolderExistError, StructureNotFoundError, ValidationError
 from itertools import product
 from math import prod
-from pymatgen.analysis.defects.generators import VoronoiInterstitialGenerator
 from pymatgen.core import Structure
 from pymatgen.io.cif import CifParser, CifBlock
 from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
@@ -393,7 +392,7 @@ class CSS:
             for structure_filename in archive.namelist():
                 with archive.open(structure_filename, "r") as file:
                     file_data = file.read().decode("utf-8")
-                    structure = CifParser.from_str(file_data).get_structures(primitive=False)[0]
+                    structure = CifParser.from_str(file_data).parse_structures(primitive=False)[0]
                     finder = SpacegroupAnalyzer(structure)
                     specie_counter = Counter(map(str, structure.species))
                     css_structures_metadata["cif_data"].append(file_data)

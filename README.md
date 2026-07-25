@@ -33,6 +33,18 @@ source .venv/bin/activate
 uv pip install csslib
 ```
 
+CSSlib requires Python 3.11–3.14. To work through the tutorial notebook, install the separate tutorial dependencies:
+
+```sh
+pip install "csslib[tutorial]"
+```
+
+For a local editable checkout, use `pip install -e ".[tutorial]"`. The tutorial pipeline diagram also requires the Graphviz executable to be installed and available on `PATH`.
+
+CSSlib depends on the lightweight `pymatgen-core` distribution. It provides the same `pymatgen.*` import paths used by CSSlib without installing the unrelated high-level analysis packages.
+
+Candidate interstitial sites remain explicit placeholder species in the input CIF and must be listed in `fictive_atoms`; the dependency migration does not change this workflow.
+
 **CSSlib** by default requires **Supercell** program. Details on **Supercell** installation can be found at the corresponding [website](https://orex.github.io/supercell/download/).
 
 As a calculator for quantum mechanical calculations, **CSSlib** assumes the use of the [VASP](https://www.vasp.at/) (Vienna Ab initio Simulation Package) software package. Also there is an optional dependency for the [QuantumEspresso](http://www.quantum-espresso.org) simulation package which can be installed after the normal installation as:
@@ -61,7 +73,7 @@ CSS generation follows an `estimate_css_space` → `generate_css` gate, and calc
 - Aleksandr Solovykh
 
 ## Tutorial
-The best way to learn how to use **CSSlib** is through the tutorial notebook located at the [tests directory](tests/csslib_example.ipynb) or at the [google collab](https://colab.research.google.com/drive/1OzYe7QXuL-BYXROnEh7hvuIW08xGlZO2?usp=sharing).
+The best way to learn how to use **CSSlib** is through the tutorial notebook located at the [tests directory](tests/csslib_example.ipynb) or at the [google collab](https://colab.research.google.com/drive/1OzYe7QXuL-BYXROnEh7hvuIW08xGlZO2?usp=sharing). Install it from a local checkout with `pip install -e ".[tutorial]"` before starting JupyterLab.
 
 ## References & Citing
 If you use this code, please consider citing works that actively used the CSS approach, which resulted in the creation of this library:
