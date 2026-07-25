@@ -1,4 +1,4 @@
 interface:
   display_name: "CSSlib Workflows"
-  short_description: "Safely generate CSS datasets and run calculations"
-  default_prompt: "Plan and run a validated CSSlib workflow."
+  short_description: "Safely build and manage crystal CSS workflows"
+  default_prompt: "Use $csslib-workflows to validate and run a safe CSSlib workflow."

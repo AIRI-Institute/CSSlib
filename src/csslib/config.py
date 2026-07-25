@@ -7,6 +7,7 @@ __all__ = [
 ]
 
 from csslib.logging_ import get_config_logger
+from decimal import Decimal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 logger = get_config_logger()
@@ -77,6 +78,10 @@ class Config(BaseModel):
             num_workers (int, optional): the number of parallel processes. Defaults to 1.
             fictive_atoms (list): list with fictive atom names. Must be filled. If there are no one fictive atom type in the system fictive_atoms should be [].  
             substitution (list[Substitutions], optional): list of required substitutions for the system.
+            oxidation_states (dict[str, Decimal] | None): explicit oxidation states for charge filtering.
+            target_net_charge (Decimal | None): requested final net charge; used together with oxidation_states.
+            charge_tolerance (Decimal): absolute tolerance for charge filtering.
+            allowed_final_compositions (list[dict[str, int]] | None): exact allowed physical atom counts.
     """
     model_config = ConfigDict(extra="forbid")
     result_dir: str = Field(min_length=1)
@@ -86,6 +91,37 @@ class Config(BaseModel):
     fictive_atoms: list[str]
     symmetry_tolerance: float = Field(default=0.7, gt=0.0)
     substitution: list[Substitution] | None = None
+    oxidation_states: dict[str, Decimal] | None = None
+    target_net_charge: Decimal | None = None
+    charge_tolerance: Decimal = Field(default=Decimal("1e-8"), ge=0)
+    allowed_final_compositions: list[dict[str, int]] | None = None
+
+    @model_validator(mode="after")
+    def validate_scientific_constraints(self):
+        if (self.oxidation_states is None) != (self.target_net_charge is None):
+            raise ValueError("oxidation_states and target_net_charge must be provided together")
+        if self.oxidation_states is not None:
+            if not self.oxidation_states or any(not name for name in self.oxidation_states):
+                raise ValueError("oxidation_states must contain non-empty species names")
+            if any(not value.is_finite() for value in self.oxidation_states.values()):
+                raise ValueError("oxidation_states must contain only finite values")
+            if self.target_net_charge is None or not self.target_net_charge.is_finite():
+                raise ValueError("target_net_charge must be finite")
+        if not self.charge_tolerance.is_finite():
+            raise ValueError("charge_tolerance must be finite")
+        if self.allowed_final_compositions is not None:
+            if not self.allowed_final_compositions:
+                raise ValueError("allowed_final_compositions must not be empty")
+            normalized = []
+            for composition in self.allowed_final_compositions:
+                if not composition or any(not name for name in composition):
+                    raise ValueError("each allowed final composition must contain non-empty species names")
+                if any(count < 0 for count in composition.values()):
+                    raise ValueError("allowed final atom counts must be non-negative")
+                normalized.append(tuple(sorted((name, count) for name, count in composition.items() if count)))
+            if len(set(normalized)) != len(normalized):
+                raise ValueError("allowed_final_compositions must not contain duplicates")
+        return self
     
     @classmethod
     def model_validate_json(cls, json_data: str | bytes | bytearray,):
@@ -101,6 +137,10 @@ class Config(BaseModel):
         message += f'  num_workers={self.num_workers},\n'
         message += f'  fictive_atoms={self.fictive_atoms},\n'
         message += f'  symmetry_tolerance={self.symmetry_tolerance},\n'
+        message += f'  oxidation_states={self.oxidation_states},\n'
+        message += f'  target_net_charge={self.target_net_charge},\n'
+        message += f'  charge_tolerance={self.charge_tolerance},\n'
+        message += f'  allowed_final_compositions={self.allowed_final_compositions},\n'
         message += f'  substitution=['
         if self.substitution is not None:
             for indx, subst in enumerate(self.substitution):
@@ -127,6 +167,9 @@ def get_available_config_fields():
     message += '  - "num_workers" - number of parallel processes (optional, default value - 1)\n'
     message += '  - "fictive_atoms" - list with fictive atom names. Must be filled. If there are no one fictive atom type in the system fictive_atoms should be [] (mandatory)\n'
     message += '  - "symmetry_tolerance" - tolerance passed to Supercell for symmetry merging (optional, default value - 0.7)\n'
+    message += '  - "oxidation_states" and "target_net_charge" - explicit charge-balance constraint; both must be provided together (optional)\n'
+    message += '  - "charge_tolerance" - absolute tolerance for the charge-balance constraint (optional, default value - 1e-8)\n'
+    message += '  - "allowed_final_compositions" - exact physical-species atom counts allowed in the final supercell; fictive atoms are excluded (optional)\n'
     message += '  - "substitution" - list of required substitutions for the system (optional). The field has the following subfields:\n'
     message += '    - "specie_to_substitute" - string with a chemical element which should be replaced (mandatory)\n'
     message += '    - "substitute_with" - string with with a chemical element that will replace the original chemical element (mandatory)\n'

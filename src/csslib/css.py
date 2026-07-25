@@ -27,6 +27,27 @@ from tqdm import tqdm
 warnings.filterwarnings("ignore")
 
 
+def _bounded_distributions(total: int, capacities: list[int]):
+    """Yield non-negative integer vectors with an exact total and per-slot bounds."""
+
+    if total < 0 or total > sum(capacities):
+        return
+    suffix_capacity = [0] * (len(capacities) + 1)
+    for index in range(len(capacities) - 1, -1, -1):
+        suffix_capacity[index] = suffix_capacity[index + 1] + capacities[index]
+    stack = [(0, total, ())]
+    while stack:
+        index, remaining, prefix = stack.pop()
+        if index == len(capacities):
+            if remaining == 0:
+                yield prefix
+            continue
+        lower = max(0, remaining - suffix_capacity[index + 1])
+        upper = min(capacities[index], remaining)
+        for count in range(upper, lower - 1, -1):
+            stack.append((index + 1, remaining - count, prefix + (count,)))
+
+
 class CSS:
     """
         Class for searching all possible chemical modifications of user-specified compounds. Runs supercell binary and stores all data obtained from supercell in .pkl.gz format in single/parallel mode.
@@ -129,6 +150,7 @@ class CSS:
             Evaluates all possible combinations of substituted species' numbers.
         """
         self.logger.info("Preparing to evaluate substitution parameters ...")
+        self._substitution_labels_natoms_list = []
         cell_natoms = len(self._structure)
         self._scale_factor = prod(map(int, self.config.supercell.split("x")))
         supercell_natoms = cell_natoms * self._scale_factor
@@ -158,42 +180,114 @@ class CSS:
                 substitute_with_labels_list.append(subst.substitute_with_labels[-1])
                 labels_to_substitute_list.append(subst.labels_to_substitute[-1])
 
-        substitute_with_natoms_list = []
-        product_range = range(1 + max([subst.substitution_high_limit_natoms for subst in self.config.substitution]))
-        product_repeat = len(substitute_with_labels_list)
-        for substitute_with_natoms in product(product_range, repeat=product_repeat):
-            idx_right = 0
-            for subst in self.config.substitution:
-                idx_left = idx_right
-                idx_right += len(set(subst.substitute_with_labels))
-                substitute_with_natoms_sum = sum(substitute_with_natoms[idx_left: idx_right])
-                allowed_natoms = subst.substitution_allowed_natoms
-                if (allowed_natoms is not None and substitute_with_natoms_sum not in allowed_natoms) or (
-                        allowed_natoms is None and (
-                            substitute_with_natoms_sum > subst.substitution_high_limit_natoms or
-                            substitute_with_natoms_sum < subst.substitution_low_limit_natoms
-                        )):
-                    break
-            else:
-                substitute_with_natoms_list.append(substitute_with_natoms)
-
         labels_to_substitute_natoms = {}
         labels_counter = Counter(self._structure.labels)
         for label_to_substitute in labels_to_substitute_list:
             labels_to_substitute_natoms[label_to_substitute] = labels_counter[label_to_substitute] * self._scale_factor
 
-        for substitute_with_natoms in substitute_with_natoms_list:
+        substitution_options = []
+        for subst in self.config.substitution:
+            label_pairs = []
+            seen_target_labels = set()
+            for target_label, source_label in zip(subst.substitute_with_labels, subst.labels_to_substitute):
+                if target_label in seen_target_labels:
+                    continue
+                seen_target_labels.add(target_label)
+                label_pairs.append((target_label, source_label))
+            capacities = [labels_to_substitute_natoms[source_label] for _, source_label in label_pairs]
+            allowed_totals = (
+                subst.substitution_allowed_natoms
+                if subst.substitution_allowed_natoms is not None
+                else range(subst.substitution_low_limit_natoms, subst.substitution_high_limit_natoms + 1)
+            )
+            options = []
+            for total in allowed_totals:
+                for distribution in _bounded_distributions(total, capacities):
+                    options.append((tuple(zip(label_pairs, distribution)), total))
+            if not options:
+                raise ConfigurationError(
+                    f"no valid atom-count distribution exists for "
+                    f"{subst.specie_to_substitute}->{subst.substitute_with}"
+                )
+            substitution_options.append(options)
+
+        base_species_counts = Counter(specie.name for specie in self._structure.species)
+        base_species_counts = Counter({name: count * self._scale_factor for name, count in base_species_counts.items()})
+        physical_species = (
+            set(base_species_counts)
+            | {subst.substitute_with for subst in self.config.substitution}
+        ) - set(self.config.fictive_atoms)
+        if self.config.oxidation_states is not None:
+            supplied_species = set(self.config.oxidation_states)
+            missing = sorted(physical_species - supplied_species)
+            unknown = sorted(supplied_species - physical_species)
+            if missing or unknown:
+                details = []
+                if missing:
+                    details.append(f"missing: {', '.join(missing)}")
+                if unknown:
+                    details.append(f"unknown/fictive: {', '.join(unknown)}")
+                raise ConfigurationError(
+                    "oxidation_states must match all possible physical species (" + "; ".join(details) + ")"
+                )
+        allowed_final_compositions = None
+        if self.config.allowed_final_compositions is not None:
+            allowed_final_compositions = set()
+            for composition in self.config.allowed_final_compositions:
+                unknown = sorted(set(composition) - physical_species)
+                if unknown:
+                    raise ConfigurationError(
+                        "allowed_final_compositions contains unknown/fictive species: " + ", ".join(unknown)
+                    )
+                normalized = tuple(
+                    sorted((species, composition.get(species, 0)) for species in physical_species if composition.get(species, 0))
+                )
+                allowed_final_compositions.add(normalized)
+
+        for selected_options in product(*substitution_options):
             labels_natoms = {}
-            for i in range(len(substitute_with_natoms)):
-                labels_natoms[substitute_with_labels_list[i]] = substitute_with_natoms[i]
-                label_to_substitute = labels_to_substitute_list[i]
-                labels_natoms[label_to_substitute] = (labels_natoms.get(label_to_substitute,
-                                                                        labels_to_substitute_natoms[label_to_substitute])
-                                                      - substitute_with_natoms[i])
-                if labels_natoms[label_to_substitute] < 0:
+            substitution_totals = []
+            valid = True
+            for assignments, total in selected_options:
+                substitution_totals.append(total)
+                for (target_label, source_label), count in assignments:
+                    labels_natoms[target_label] = count
+                    labels_natoms[source_label] = (
+                        labels_natoms.get(source_label, labels_to_substitute_natoms[source_label]) - count
+                    )
+                    if labels_natoms[source_label] < 0:
+                        valid = False
+                        break
+                if not valid:
                     break
-            else:
-                self._substitution_labels_natoms_list.append(labels_natoms)
+            if not valid:
+                continue
+
+            final_species_counts = base_species_counts.copy()
+            for subst, substituted in zip(self.config.substitution, substitution_totals):
+                final_species_counts[subst.specie_to_substitute] -= substituted
+                final_species_counts[subst.substitute_with] += substituted
+            physical_composition = {
+                species: count
+                for species, count in final_species_counts.items()
+                if species not in self.config.fictive_atoms and count
+            }
+            if allowed_final_compositions is not None:
+                normalized = tuple(sorted(physical_composition.items()))
+                if normalized not in allowed_final_compositions:
+                    continue
+            if self.config.oxidation_states is not None:
+                net_charge = sum(
+                    count * self.config.oxidation_states[species]
+                    for species, count in physical_composition.items()
+                )
+                if abs(net_charge - self.config.target_net_charge) > self.config.charge_tolerance:
+                    continue
+            self._substitution_labels_natoms_list.append(labels_natoms)
+        if not self._substitution_labels_natoms_list:
+            if self.config.oxidation_states is not None or self.config.allowed_final_compositions is not None:
+                raise ConfigurationError("no substitution compositions satisfy the configured scientific constraints")
+            raise ConfigurationError("no valid combined substitution composition exists")
         self.logger.info("Substitution parameters are evaluated successfully!")
 
     def _create_and_save_substitution_template(self) -> None:

@@ -43,7 +43,25 @@ For a local editable checkout, use `pip install -e ".[tutorial]"`. The tutorial 
 
 CSSlib depends on the lightweight `pymatgen-core` distribution. It provides the same `pymatgen.*` import paths used by CSSlib without installing the unrelated high-level analysis packages.
 
-Candidate interstitial sites remain explicit placeholder species in the input CIF and must be listed in `fictive_atoms`; the dependency migration does not change this workflow.
+Candidate interstitial sites remain explicit placeholder species in the input CIF and must be listed in `fictive_atoms`. CSSlib can now construct such a candidate sublattice directly, without `pymatgen-analysis-defects`:
+
+```python
+from csslib import generate_interstitial_structure
+
+structure = generate_interstitial_structure(
+    "host.cif",
+    fictive_atom="Np",
+    output_filename="host_interstitial.cif",
+)
+
+for site in structure:
+    if site.label.startswith("Np"):
+        print(site.label, site.frac_coords)
+```
+
+Symmetry-equivalent positions receive the same label (`Np0`, `Np1`, and so on), so the generated CIF can be passed to the existing CSS pipeline with `"fictive_atoms": ["Np"]`. Existing output files are protected unless `overwrite=True` is passed.
+
+The search uses vertices of a periodic Voronoi tessellation and reports geometric candidates only. It can miss relevant positions on Voronoi faces or edges and does not establish that an interstitial defect is energetically stable. The defaults `min_distance=0.9` Å and `clustering_tolerance=0.5` Å are numerical filters, not universal physical radii; adjust them for the host structure and intended impurity.
 
 **CSSlib** by default requires **Supercell** program. Details on **Supercell** installation can be found at the corresponding [website](https://orex.github.io/supercell/download/).
 
@@ -58,7 +76,7 @@ uv sync --group espresso
 
 ## Agent plugin
 
-The project-local [`csslib-agent`](csslib-agent) Codex plugin exposes six MCP tools: CIF inspection, CSS size estimation, guarded CSS generation, dataset selection/do-selection, calculation planning, and guarded local/remote calculation launch.
+The project-local [`csslib-agent`](csslib-agent) Codex plugin exposes eleven MCP tools covering provenance-aware MP/AFLOW acquisition, CIF inspection, constrained CSS estimation/generation, dataset selection/do-selection, calculation planning/preflight, and calculation launch/status/cancel/resume.
 
 Install CSSlib with the stable MCP v1 extra before loading the plugin directory in Codex:
 
@@ -66,7 +84,19 @@ Install CSSlib with the stable MCP v1 extra before loading the plugin directory 
 pip install -e ".[agent]"
 ```
 
-CSS generation follows an `estimate_css_space` → `generate_css` gate, and calculations follow a `plan_calculation` → `run_calculation` gate. Remote passwords and private-key passphrases are not accepted as tool arguments; use SSH agent or the documented `CSSLIB_SSH_PASSWORD` / `CSSLIB_SSH_KEY_PASSPHRASE` environment variables instead.
+Materials Project acquisition is a deliberately separate optional dependency because `mp-api` brings the full MP client stack:
+
+```sh
+pip install -e ".[agent,sources]"
+```
+
+CSS generation follows an `inspect_cif` → `estimate_css_space` → `generate_css` gate. The request must explicitly enable or disable charge/composition constraints; oxidation states are never inferred. Estimates include pre-symmetry configuration count, conservative storage/planning-memory bounds, free disk, and Supercell availability.
+
+Calculations follow a `plan_calculation` → `preflight_calculation` → `run_calculation` gate. Preflight checks disk reserve, best-effort remote quota, the exact launcher and VASP/QE executable, parser support, and live scheduler capacity. Running work can be monitored, cancelled, and resumed safely within the same MCP server process; status is atomically checkpointed to `calculation_state.pkl.gz`.
+
+Remote passwords, private-key passphrases, and Materials Project API keys are not accepted as tool arguments. Use SSH agent or the documented `CSSLIB_SSH_PASSWORD`, `CSSLIB_SSH_KEY_PASSPHRASE`, and `MP_API_KEY` environment variables outside chat.
+
+See [`csslib-agent/TESTING.md`](csslib-agent/TESTING.md) for automated tests and safe manual smoke scenarios.
 
 ## Contributors
 - Aleksey Krautsou

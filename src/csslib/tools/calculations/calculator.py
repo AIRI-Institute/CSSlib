@@ -10,6 +10,7 @@ __all__ = [
 import copy
 import os
 import re
+import tempfile
 import threading
 import time
 from collections import deque
@@ -53,6 +54,7 @@ class ActiveCalculation:
     worker: Worker | RemoteWorker
     submitted_at: float = field(default_factory=time.time)
     state: JobState = JobState.UNKNOWN
+    operation_lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
 
 class Calculator:
@@ -62,6 +64,7 @@ class Calculator:
 
     INSPECTOR_INTERVAL_SECONDS = 10
     REPLAN_WAIT_SECONDS = 10
+    STATE_FILENAME = "calculation_state.pkl.gz"
 
     def __init__(
         self,
@@ -128,6 +131,8 @@ class Calculator:
         self.__workers_distribution = {}
 
         self.__state_lock = threading.RLock()
+        self.__control_lock = threading.RLock()
+        self.__save_lock = threading.Lock()
         self.__change_event = threading.Event()
         self.__stop_event = threading.Event()
         
@@ -137,6 +142,11 @@ class Calculator:
         self.__active_calculations: dict[Any, ActiveCalculation] = {}
         self.__priority_pending_indices = deque()
         self.__errors: list[tuple[Any, str, str]] = []
+        self.__force_restart_indices: set[Any] = set()
+        self.__run_active = False
+        self.__loop_error: str | None = None
+        self.__state_save_error: str | None = None
+        self.__state_path = os.path.join(self.__local_path, self.STATE_FILENAME)
         logger.debug(
             "Calculator initialized: structures=%d, use_local=%s, remote_servers=%d, local_path=%s, remote_path=%s.",
             len(self.__data),
@@ -162,7 +172,7 @@ class Calculator:
                 logger.info("Remote server %s is connected.", server_ip)
             else:
                 logger.warning("Remote server %s is unavailable and will be skipped.", server_ip)
-        if self.__configurations is not None and not self.__connections:
+        if self.__configurations and not self.__connections:
             raise CalculatorError("No one connection was successful. Please verify your internet connection or connection settings.")
 
     def __validate_init_parameters(self):
@@ -244,13 +254,57 @@ class Calculator:
         if "calculation_status" not in self.__data.columns:
             self.__data["calculation_status"] = [JobState.PENDING for _ in range(len(self.__data))]
         else:
-            self.__data["calculation_status"][(self.__data["calculation_status"] == JobState.FAILED) | (self.__data["calculation_status"] == JobState.CANCELLED)] = JobState.PENDING
-            self.__data["calculation_status"][(self.__data["calculation_status"] == JobState.RUNNING) | (self.__data["calculation_status"] == JobState.UNKNOWN)] = JobState.UNKNOWN if not force else JobState.PENDING
+            frame = self.__data.get_df()
+            retry_mask = frame["calculation_status"].isin((JobState.FAILED, JobState.CANCELLED))
+            self.__force_restart_indices.update(frame.index[retry_mask].tolist())
+            frame.loc[retry_mask, "calculation_status"] = JobState.PENDING
+
+            uncertain_mask = frame["calculation_status"].isin((JobState.RUNNING, JobState.UNKNOWN))
+            if force:
+                self.__force_restart_indices.update(frame.index[uncertain_mask].tolist())
+                frame.loc[uncertain_mask, "calculation_status"] = JobState.PENDING
+            else:
+                frame.loc[uncertain_mask, "calculation_status"] = JobState.UNKNOWN
         if "calculation_info" not in self.__data.columns:
             self.__data["calculation_info"] = [CalculationInfo() for _ in range(len(self.__data))]
         if "calculation_output" not in self.__data.columns:
             self.__data["calculation_output"] = [None for _ in range(len(self.__data))]
         logger.debug("Calculator dataset is prepared with status, info and output columns.")
+
+    def __persist_state(self, *, strict: bool = False) -> bool:
+        """Atomically stores the current DataLoader dataframe in ``local_path``."""
+
+        temporary_path = None
+        try:
+            os.makedirs(self.__local_path, exist_ok=True)
+            with self.__save_lock:
+                with self.__state_lock:
+                    frame = self.__data.get_df().copy(deep=True)
+                descriptor, temporary_path = tempfile.mkstemp(
+                    prefix=".calculation-state-",
+                    suffix=".pkl.gz",
+                    dir=self.__local_path,
+                )
+                os.close(descriptor)
+                frame.to_pickle(temporary_path, compression="gzip")
+                os.replace(temporary_path, self.__state_path)
+                temporary_path = None
+            with self.__state_lock:
+                self.__state_save_error = None
+            return True
+        except Exception as exc:
+            with self.__state_lock:
+                self.__state_save_error = str(exc)
+            logger.exception("Unable to save calculation state to %s.", self.__state_path)
+            if strict:
+                raise CalculatorError(f"Unable to save initial calculation state to {self.__state_path}: {exc}") from exc
+            return False
+        finally:
+            if temporary_path is not None:
+                try:
+                    os.remove(temporary_path)
+                except FileNotFoundError:
+                    pass
 
     def __clone_inputs(self):
         """
@@ -293,6 +347,7 @@ class Calculator:
         
         calculation_name = f"structure_{self.__sanitize_name(index)}"
         inputs = self.__clone_inputs()
+        force_restart = index in self.__force_restart_indices
         if server == "local":
             return Worker(
                 cmd=self.__cmd["local"],
@@ -303,6 +358,7 @@ class Calculator:
                 calculation_name=calculation_name,
                 work_root=self.__remote_path,
                 local_path=self.__local_path,
+                force_restart=force_restart,
             )
 
         return RemoteWorker(
@@ -319,6 +375,7 @@ class Calculator:
             calculation_name=calculation_name,
             remote_root=self.__remote_path,
             local_path=self.__local_path,
+            force_restart=force_restart,
         )
 
     def __build_slot_connection(self, server: str) -> RemoteConnection | None:
@@ -365,7 +422,17 @@ class Calculator:
         logger.error("Calculation index=%s on %s failed: %s", active.index, active.server, message)
         return True
 
-    def __store_state(self, active: ActiveCalculation, state: JobState):
+    def __record_cancelled(self, active: ActiveCalculation) -> bool:
+        """Removes an active calculation and records a terminal cancellation."""
+
+        with self.__state_lock:
+            if self.__active_calculations.pop(active.index, None) is None:
+                return False
+            self.__data.at[active.index, "calculation_status"] = JobState.CANCELLED
+        logger.warning("Calculation index=%s on %s was cancelled.", active.index, active.server)
+        return True
+
+    def __store_state(self, active: ActiveCalculation, state: JobState) -> bool:
         """
             Updates dataframe status for an active calculation.
 
@@ -375,8 +442,11 @@ class Calculator:
         """
 
         with self.__state_lock:
-            if active.index in self.__active_calculations:
-                self.__data.at[active.index, "calculation_status"] = state
+            if active.index not in self.__active_calculations:
+                return False
+            previous_state = self.__data.at[active.index, "calculation_status"]
+            self.__data.at[active.index, "calculation_status"] = state
+            return previous_state != state
 
     def __finalize_completed_calculation(self, active: ActiveCalculation) -> bool:
         """
@@ -418,37 +488,47 @@ class Calculator:
 
         has_changes = False
         for active in active_snapshot:
-            try:
-                inspection = active.worker.inspect()
-            except Exception as exc:
-                logger.exception("Unable to inspect calculation index=%s on %s.", active.index, active.server)
-                has_changes = self.__record_failure(active, str(exc)) or has_changes
-                continue
+            with active.operation_lock:
+                with self.__state_lock:
+                    if self.__active_calculations.get(active.index) is not active:
+                        continue
+                try:
+                    inspection = active.worker.inspect()
+                except Exception as exc:
+                    logger.exception("Unable to inspect calculation index=%s on %s.", active.index, active.server)
+                    has_changes = self.__record_failure(active, str(exc)) or has_changes
+                    continue
 
-            if inspection.state != active.state:
-                logger.info(
-                    "Calculation index=%s on %s changed state: %s -> %s.",
-                    active.index,
-                    active.server,
-                    active.state.value,
-                    inspection.state.value,
-                )
-                active.state = inspection.state
-                has_changes = True
+                if inspection.state != active.state:
+                    logger.info(
+                        "Calculation index=%s on %s changed state: %s -> %s.",
+                        active.index,
+                        active.server,
+                        active.state.value,
+                        inspection.state.value,
+                    )
+                    with self.__state_lock:
+                        active.state = inspection.state
+                    has_changes = True
 
-            if inspection.state == JobState.COMPLETED:
-                has_changes = self.__finalize_completed_calculation(active) or has_changes
-                continue
+                if inspection.state == JobState.COMPLETED:
+                    has_changes = self.__finalize_completed_calculation(active) or has_changes
+                    continue
 
-            if inspection.state == JobState.FAILED:
-                message = inspection.message or "Calculation failed."
-                has_changes = self.__record_failure(active, message) or has_changes
-                continue
+                if inspection.state == JobState.FAILED:
+                    message = inspection.message or "Calculation failed."
+                    has_changes = self.__record_failure(active, message) or has_changes
+                    continue
 
-            self.__store_state(active, inspection.state)
+                if inspection.state == JobState.CANCELLED:
+                    has_changes = self.__record_cancelled(active) or has_changes
+                    continue
+
+                has_changes = self.__store_state(active, inspection.state) or has_changes
 
         if has_changes:
             self.__change_event.set()
+            self.__persist_state()
         return has_changes
 
     def __inspection_loop(self):
@@ -473,20 +553,44 @@ class Calculator:
             index, server, message = self.__errors[0]
         raise CalculatorError(f"{len(self.__errors)} calculations failed. First error: index={index}, server={server}, error={message}")
 
-    def __cancel_active_calculations(self):
+    def __cancel_active_calculations(self, indices: set[Any] | None = None) -> tuple[list[Any], list[Any]]:
         """
             Attempts to cancel all calculations that are still marked as active.
         """
         with self.__state_lock:
-            active_snapshot = list(self.__active_calculations.values())
+            active_snapshot = [
+                active for active in self.__active_calculations.values()
+                if indices is None or active.index in indices
+            ]
+        cancelled_indices = []
+        failed_indices = []
+        has_changes = False
         for active in active_snapshot:
-            try:
-                if active.worker.cancel():
-                    logger.warning("Cancelled active calculation index=%s on %s.", active.index, active.server)
-            except Exception:
-                logger.exception("Unable to cancel calculation index=%s on %s.", active.index, active.server)
-                continue
-            self.__data.at[active.index, "calculation_status"] = JobState.FAILED
+            with active.operation_lock:
+                with self.__state_lock:
+                    if self.__active_calculations.get(active.index) is not active:
+                        continue
+                try:
+                    inspection = active.worker.inspect()
+                    if inspection.state == JobState.COMPLETED:
+                        has_changes = self.__finalize_completed_calculation(active) or has_changes
+                        continue
+                    if inspection.state == JobState.FAILED:
+                        has_changes = self.__record_failure(active, inspection.message or "Calculation failed.") or has_changes
+                        continue
+                    if inspection.state == JobState.CANCELLED or active.worker.cancel():
+                        if self.__record_cancelled(active):
+                            cancelled_indices.append(active.index)
+                            has_changes = True
+                        continue
+                except Exception:
+                    logger.exception("Unable to cancel calculation index=%s on %s.", active.index, active.server)
+                failed_indices.append(active.index)
+
+        if has_changes:
+            self.__change_event.set()
+            self.__persist_state()
+        return cancelled_indices, failed_indices
 
     def __active_mpi_counts(self) -> dict[str, int]:
         """
@@ -575,7 +679,7 @@ class Calculator:
             return '\n'.join(lines)
         return cif_data
 
-    def __launch_calculation(self, index: Any, server: str):
+    def __launch_calculation(self, index: Any, server: str) -> bool:
         """
             Starts one calculation on the selected server and stores its initial metadata.
 
@@ -583,22 +687,29 @@ class Calculator:
                 index (Any): dataset index of the structure that should be launched.
                 server (str): target server name for the new calculation.
         """
-        cif_data = self.__remove_fictive_atoms(self.__data.at[index, "cif_data"])
-        connection = self.__build_slot_connection(server)
-        worker = self.__build_worker(server, index, cif_data, connection)
-        logger.info("Launching calculation index=%s on %s.", index, server)
-        info = worker.start()
-        active = ActiveCalculation(
-            index=index,
-            server=server,
-            worker=worker,
-            state=JobState.PENDING if isinstance(self.__cmd[server], SLURM) else JobState.RUNNING,
-        )
-        with self.__state_lock:
-            self.__active_calculations[index] = active
-            self.__data.at[index, "calculation_status"] = JobState.RUNNING
-            self.__data.at[index, "calculation_info"] = CalculationInfo(**info)
-        logger.debug("Calculation index=%s on %s started with info=%s.", index, server, info)
+        with self.__control_lock:
+            with self.__state_lock:
+                if self.__stop_event.is_set() or self.__data.at[index, "calculation_status"] != JobState.PENDING:
+                    return False
+            cif_data = self.__remove_fictive_atoms(self.__data.at[index, "cif_data"])
+            connection = self.__build_slot_connection(server)
+            worker = self.__build_worker(server, index, cif_data, connection)
+            logger.info("Launching calculation index=%s on %s.", index, server)
+            info = worker.start()
+            initial_state = JobState.PENDING if isinstance(self.__cmd[server], SLURM) else JobState.RUNNING
+            active = ActiveCalculation(
+                index=index,
+                server=server,
+                worker=worker,
+                state=initial_state,
+            )
+            with self.__state_lock:
+                self.__active_calculations[index] = active
+                self.__data.at[index, "calculation_status"] = initial_state
+                self.__data.at[index, "calculation_info"] = CalculationInfo(**info)
+                self.__force_restart_indices.discard(index)
+            logger.debug("Calculation index=%s on %s started with info=%s.", index, server, info)
+            return True
 
     def __server_sort_key(self, server: str) -> tuple[int, int, str]:
         """
@@ -631,20 +742,33 @@ class Calculator:
 
         with self.__state_lock:
             active_snapshot = list(self.__active_calculations.values())
-        migratable = [active for active in active_snapshot if active.worker.can_migrate_pending()]
+        migratable = []
+        for active in active_snapshot:
+            with active.operation_lock:
+                with self.__state_lock:
+                    if self.__active_calculations.get(active.index) is not active:
+                        continue
+                if active.worker.can_migrate_pending():
+                    migratable.append(active)
         if not migratable:
             return False
 
         has_changes = False
         for active in sorted(migratable, key=lambda item: item.submitted_at)[:mpi_free_slots]:
-            if not active.worker.cancel():
-                continue
-            with self.__state_lock:
-                self.__active_calculations.pop(active.index, None)
-                self.__data.at[active.index, "calculation_status"] = JobState.PENDING
-                self.__data.at[active.index, "calculation_info"] = CalculationInfo()
-                self.__priority_pending_indices.appendleft(active.index)
-            has_changes = True
+            with active.operation_lock:
+                with self.__state_lock:
+                    if self.__active_calculations.get(active.index) is not active:
+                        continue
+                if not active.worker.cancel():
+                    continue
+                with self.__state_lock:
+                    self.__active_calculations.pop(active.index, None)
+                    self.__data.at[active.index, "calculation_status"] = JobState.PENDING
+                    self.__data.at[active.index, "calculation_info"] = CalculationInfo()
+                    self.__priority_pending_indices.appendleft(active.index)
+                has_changes = True
+        if has_changes:
+            self.__persist_state()
         return has_changes
 
     def __dispatch_pending(self):
@@ -669,8 +793,11 @@ class Calculator:
         for server in sorted(launch_slots, key=self.__server_sort_key):
             server_sequence.extend([server] * launch_slots[server])
 
+        launched = False
         for server, index in zip(server_sequence, pending_indices):
-            self.__launch_calculation(index, server)
+            launched = self.__launch_calculation(index, server) or launched
+        if launched:
+            self.__persist_state()
 
     def __is_finished(self) -> bool:
         """
@@ -679,7 +806,8 @@ class Calculator:
             Return:
                 bool: True if all dataset rows are completed and no active calculations remain.
         """
-        if any(status != JobState.COMPLETED for status in self.__data.calculation_status):
+        terminal_states = {JobState.COMPLETED, JobState.FAILED, JobState.CANCELLED}
+        if any(status not in terminal_states for status in self.__data.calculation_status):
             return False
         return not self.__active_calculations
 
@@ -690,7 +818,7 @@ class Calculator:
         
         interrupted = False
         try:
-            while True:
+            while not self.__stop_event.is_set():
                 self.__raise_if_errors()
                 with self.__state_lock:
                     if self.__is_finished():
@@ -705,6 +833,10 @@ class Calculator:
         except KeyboardInterrupt:
             interrupted = True
             logger.warning("Calculator run was interrupted by user. Synchronizing completed calculations before exit.")
+            raise
+        except Exception as exc:
+            with self.__state_lock:
+                self.__loop_error = str(exc)
             raise
         finally:
             self.__stop_event.set()
@@ -721,8 +853,315 @@ class Calculator:
                 self.__synchronize_active_calculations()
             if self.__errors and not interrupted:
                 self.__cancel_active_calculations()
+            self.__persist_state()
+            with self.__state_lock:
+                self.__run_active = False
 
         self.__raise_if_errors()
+
+    def status(self, *, refresh: bool = True) -> dict[str, Any]:
+        """
+            Returns a thread-safe snapshot of calculation progress.
+
+            Args:
+                refresh (bool, optional): inspect active workers before building the snapshot. Defaults to True.
+
+            Return:
+                dict[str, Any]: aggregate state, per-state counts, active job metadata, errors and state-file path.
+        """
+
+        if "calculation_status" not in self.__data.columns:
+            return {
+                "state": "NOT_STARTED",
+                "total": len(self.__data),
+                "counts": {},
+                "active": [],
+                "errors": [],
+                "state_path": self.__state_path,
+                "loop_error": self.__loop_error,
+                "persistence_error": self.__state_save_error,
+            }
+
+        if refresh:
+            with self.__state_lock:
+                has_active = bool(self.__active_calculations)
+            if has_active:
+                self.__synchronize_active_calculations()
+
+        with self.__state_lock:
+            raw_statuses = list(self.__data["calculation_status"])
+            counts = {state.value: 0 for state in JobState}
+            for state in raw_statuses:
+                key = state.value if isinstance(state, JobState) else str(state)
+                counts[key] = counts.get(key, 0) + 1
+
+            active = []
+            for item in self.__active_calculations.values():
+                info = self.__data.at[item.index, "calculation_info"]
+                active.append({
+                    "index": item.index,
+                    "server": item.server,
+                    "state": item.state.value,
+                    "jobid": getattr(info, "jobid", None),
+                })
+
+            if self.__run_active:
+                overall_state = JobState.RUNNING.value
+            elif raw_statuses and all(state == JobState.COMPLETED for state in raw_statuses):
+                overall_state = JobState.COMPLETED.value
+            elif any(state == JobState.FAILED for state in raw_statuses):
+                overall_state = JobState.FAILED.value
+            elif any(state in (JobState.RUNNING, JobState.UNKNOWN) for state in raw_statuses) or active:
+                overall_state = JobState.UNKNOWN.value
+            elif any(state == JobState.CANCELLED for state in raw_statuses):
+                overall_state = JobState.CANCELLED.value
+            else:
+                overall_state = JobState.PENDING.value
+
+            errors = [
+                {"index": index, "server": server, "message": message}
+                for index, server, message in self.__errors
+            ]
+            return {
+                "state": overall_state,
+                "total": len(raw_statuses),
+                "counts": counts,
+                "active": active,
+                "errors": errors,
+                "state_path": self.__state_path,
+                "loop_error": self.__loop_error,
+                "persistence_error": self.__state_save_error,
+            }
+
+    def cancel(self, indices: list[Any] | tuple[Any, ...] | set[Any] | None = None) -> dict[str, Any]:
+        """
+            Cancels selected calculations, or the complete run when ``indices`` is omitted.
+
+            Args:
+                indices (collection, optional): dataframe indices to cancel. Omitting it also stops further dispatch.
+
+            Return:
+                dict[str, Any]: updated status plus successfully and unsuccessfully cancelled indices.
+        """
+
+        if "calculation_status" not in self.__data.columns:
+            raise CalculatorError("Calculations have not been started yet.")
+
+        cancel_all = indices is None
+        with self.__control_lock:
+            with self.__state_lock:
+                available_indices = set(self.__data.get_df().index)
+                requested_indices = available_indices if cancel_all else set(indices)
+                missing_indices = requested_indices - available_indices
+                if missing_indices:
+                    raise CalculatorError(f"Unknown calculation indices: {sorted(missing_indices, key=str)}")
+                if cancel_all:
+                    self.__stop_event.set()
+
+                cancelled_indices = []
+                active_indices = set(self.__active_calculations)
+                for index in requested_indices:
+                    state = self.__data.at[index, "calculation_status"]
+                    if state == JobState.PENDING and index not in active_indices:
+                        self.__data.at[index, "calculation_status"] = JobState.CANCELLED
+                        cancelled_indices.append(index)
+
+            active_cancelled, failed_indices = self.__cancel_active_calculations(requested_indices)
+            cancelled_indices.extend(active_cancelled)
+            with self.__state_lock:
+                active_indices = set(self.__active_calculations)
+                unresolved_indices = [
+                    index for index in requested_indices
+                    if self.__data.at[index, "calculation_status"] in (JobState.RUNNING, JobState.UNKNOWN)
+                    and index not in active_indices
+                ]
+            failed_indices.extend(unresolved_indices)
+            self.__change_event.set()
+            self.__persist_state()
+
+        if cancel_all and self.__looper is not None and self.__looper is not threading.current_thread():
+            self.__looper.join(timeout=self.REPLAN_WAIT_SECONDS + self.INSPECTOR_INTERVAL_SECONDS + 2)
+
+        result = self.status(refresh=False)
+        result["cancelled_indices"] = sorted(set(cancelled_indices), key=str)
+        result["not_cancelled_indices"] = sorted(set(failed_indices), key=str)
+        return result
+
+    def resume(
+        self,
+        indices: list[Any] | tuple[Any, ...] | set[Any] | None = None,
+        *,
+        retry_failed: bool = False,
+        nonblocking: bool = False,
+        one_connection_per_server: bool = True,
+    ):
+        """
+            Restarts cancelled calculations and, when requested, failed calculations.
+
+            Existing package checkpoint files are preserved. CSSlib clears only its completion marker and launches a
+            fresh process/job, so physical continuation still depends on the VASP/QE input settings.
+
+            Args:
+                indices (collection, optional): rows to restart. Defaults to every resumable row.
+                retry_failed (bool, optional): also permit FAILED rows. Defaults to False.
+                nonblocking (bool, optional): run the dispatch loop in a background thread. Defaults to False.
+                one_connection_per_server (bool, optional): share one remote connection per server. Defaults to True.
+
+            Return:
+                DataLoader: the same DataLoader instance with updated lifecycle columns.
+        """
+
+        if "calculation_status" not in self.__data.columns:
+            raise CalculatorError("Calculations have not been started yet.")
+
+        with self.__control_lock:
+            with self.__state_lock:
+                if self.__run_active or self.__active_calculations:
+                    raise CalculatorError("Cannot resume while calculations are still active. Cancel or wait for them first.")
+                available_indices = set(self.__data.get_df().index)
+                resumable_states = {JobState.CANCELLED}
+                if retry_failed:
+                    resumable_states.add(JobState.FAILED)
+                selected_indices = (
+                    {
+                        index for index in available_indices
+                        if self.__data.at[index, "calculation_status"] in resumable_states
+                    }
+                    if indices is None else set(indices)
+                )
+                missing_indices = selected_indices - available_indices
+                if missing_indices:
+                    raise CalculatorError(f"Unknown calculation indices: {sorted(missing_indices, key=str)}")
+                invalid_indices = [
+                    index for index in selected_indices
+                    if self.__data.at[index, "calculation_status"] not in resumable_states
+                ]
+                if invalid_indices:
+                    allowed = "CANCELLED or FAILED" if retry_failed else "CANCELLED"
+                    raise CalculatorError(
+                        f"Only {allowed} calculations can be resumed. Invalid indices: {sorted(invalid_indices, key=str)}"
+                    )
+                if not selected_indices:
+                    raise CalculatorError("No cancelled calculations are available to resume.")
+
+                remaining_errors = [error for error in self.__errors if error[0] not in selected_indices]
+                if remaining_errors:
+                    raise CalculatorError("Failed calculations remain outside the requested resume set.")
+
+                previous_rows = {
+                    index: (
+                        self.__data.at[index, "calculation_status"],
+                        self.__data.at[index, "calculation_info"],
+                        self.__data.at[index, "calculation_output"],
+                    )
+                    for index in selected_indices
+                }
+                previous_errors = list(self.__errors)
+                for index in selected_indices:
+                    self.__data.at[index, "calculation_status"] = JobState.PENDING
+                    self.__data.at[index, "calculation_info"] = CalculationInfo()
+                    self.__data.at[index, "calculation_output"] = None
+                self.__force_restart_indices.update(selected_indices)
+                self.__errors = remaining_errors
+                self.__loop_error = None
+
+        try:
+            self.__persist_state(strict=True)
+            return self.__start_runtime(
+                nonblocking=nonblocking,
+                force=False,
+                one_connection_per_server=one_connection_per_server,
+                prepare_dataset=False,
+            )
+        except Exception:
+            with self.__control_lock:
+                with self.__state_lock:
+                    startup_failed = self.__loop_error is None and not self.__active_calculations
+                    if startup_failed:
+                        for index, (state, info, output) in previous_rows.items():
+                            self.__data.at[index, "calculation_status"] = state
+                            self.__data.at[index, "calculation_info"] = info
+                            self.__data.at[index, "calculation_output"] = output
+                        self.__force_restart_indices.difference_update(selected_indices)
+                        self.__errors = previous_errors
+                if startup_failed:
+                    self.__persist_state()
+            raise
+
+    def __start_runtime(
+        self,
+        *,
+        nonblocking: bool,
+        force: bool,
+        one_connection_per_server: bool,
+        prepare_dataset: bool,
+    ):
+        with self.__control_lock:
+            with self.__state_lock:
+                if self.__run_active:
+                    raise CalculatorError("This Calculator instance is already running.")
+                if self.__active_calculations:
+                    raise CalculatorError("Tracked calculations are still active; refusing to start a duplicate run.")
+                self.__run_active = True
+                self.__loop_error = None
+
+            try:
+                self.__single_mode = one_connection_per_server
+                if prepare_dataset:
+                    self._prepare_dataset(force=force)
+                with self.__state_lock:
+                    unresolved_indices = [
+                        index for index in self.__data.get_df().index
+                        if self.__data.at[index, "calculation_status"] in (JobState.RUNNING, JobState.UNKNOWN)
+                    ]
+                if unresolved_indices:
+                    raise CalculatorError(
+                        "Dataset contains unresolved RUNNING/UNKNOWN calculations. "
+                        "Inspect the original jobs before using force=True. "
+                        f"Indices: {sorted(unresolved_indices, key=str)}"
+                    )
+                os.makedirs(self.__local_path, exist_ok=True)
+                if self.__use_local:
+                    os.makedirs(self.__remote_path, exist_ok=True)
+                logger.info("Calculator run started. Structures=%d, nonblocking=%s.", len(self.__data), nonblocking)
+
+                if self.__configurations:
+                    self._connect()
+                    self.__scheduler.load_connections(self.__connections)
+
+                self.__workers_distribution = self.__scheduler()
+                if sum(self.__workers_distribution.values()) <= 0:
+                    raise CalculatorError("No available workers were detected for the current set of resources.")
+                logger.info("Initial workers distribution: %s", self.__workers_distribution)
+
+                self.__stop_event.clear()
+                self.__change_event.clear()
+                with self.__state_lock:
+                    if prepare_dataset:
+                        self.__errors.clear()
+                    self.__priority_pending_indices.clear()
+                self.__persist_state(strict=True)
+
+                self.__inspector = threading.Thread(target=self.__inspection_loop, name="csslib-calculation-inspector", daemon=True)
+                self.__inspector.start()
+                if nonblocking:
+                    self.__looper = threading.Thread(target=self.__loop, name="csslib-calculator-looper", daemon=True)
+                    self.__looper.start()
+                    logger.info("Calculator loop is started in nonblocking mode.")
+                else:
+                    self.__looper = None
+            except Exception:
+                self.__stop_event.set()
+                with self.__state_lock:
+                    self.__run_active = False
+                self.__persist_state()
+                raise
+
+        if not nonblocking:
+            self.__loop()
+
+        logger.info("Calculator run was initialized.")
+        return self.__data
 
     def run(self, /, nonblocking: bool = False, force: bool = False, one_connection_per_server: bool = True):
         """
@@ -736,40 +1175,12 @@ class Calculator:
             Return:
                 DataLoader: updated DataLoader object with calculation statuses, metadata and parsed outputs.
         """
-        self.__single_mode = one_connection_per_server
-        self._prepare_dataset(force=force)
-        os.makedirs(self.__local_path, exist_ok=True)
-        if self.__use_local:
-            os.makedirs(self.__remote_path, exist_ok=True)
-        logger.info("Calculator run started. Structures=%d, nonblocking=%s.", len(self.__data), nonblocking)
-
-        if self.__configurations is not None:
-            self._connect()
-            self.__scheduler.load_connections(self.__connections)
-
-        self.__workers_distribution = self.__scheduler()
-        if sum(self.__workers_distribution.values()) <= 0:
-            raise CalculatorError("No available workers were detected for the current set of resources.")
-        logger.info("Initial workers distribution: %s", self.__workers_distribution)
-
-        self.__stop_event.clear()
-        self.__change_event.clear()
-        self.__errors.clear()
-        with self.__state_lock:
-            self.__active_calculations.clear()
-            self.__priority_pending_indices.clear()
-
-        self.__inspector = threading.Thread(target=self.__inspection_loop, name="csslib-calculation-inspector", daemon=True)
-        self.__inspector.start()
-        if not nonblocking:
-            self.__loop()
-        else:
-            self.__looper = threading.Thread(target=self.__loop, name="csslib-calculator-looper", daemon=True)
-            self.__looper.start()
-            logger.info("Calculator loop is started in nonblocking mode.")
-        
-        logger.info("Calculator run finished.")
-        return self.__data
+        return self.__start_runtime(
+            nonblocking=nonblocking,
+            force=force,
+            one_connection_per_server=one_connection_per_server,
+            prepare_dataset=True,
+        )
 
 
 class VaspCalculator(Calculator):

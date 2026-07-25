@@ -41,14 +41,15 @@ class JobInspection:
 class _BaseWorker:
     """Common functionality for local and remote workers."""
 
-    FAILED_SLURM_STATES = {"BOOT_FAIL", "CANCELLED", "DEADLINE", "FAILED", "NODE_FAIL", "OUT_OF_MEMORY", "PREEMPTED", "TIMEOUT"}
+    CANCELLED_SLURM_STATES = {"CANCELLED"}
+    FAILED_SLURM_STATES = {"BOOT_FAIL", "DEADLINE", "FAILED", "NODE_FAIL", "OUT_OF_MEMORY", "PREEMPTED", "TIMEOUT"}
     PENDING_SLURM_STATES = {"CONFIGURING", "PENDING", "RESV_DEL_HOLD", "REQUEUE_FED", "REQUEUE_HOLD", "REQUEUED", "RESIZING", "SIGNALING", "SPECIAL_EXIT", "STAGE_OUT", "SUSPENDED"}
     RUNNING_SLURM_STATES = {"COMPLETING", "RUNNING"}
     
     GENERATED_SBATCH_SCRIPT = "csslib.sh"
     MAX_UNKNOWN_SLURM_POLLS = 12
     COMPLETED_SLURM_STATES = {"COMPLETED"}
-    KNOWN_SLURM_STATES = FAILED_SLURM_STATES | PENDING_SLURM_STATES | RUNNING_SLURM_STATES | COMPLETED_SLURM_STATES
+    KNOWN_SLURM_STATES = CANCELLED_SLURM_STATES | FAILED_SLURM_STATES | PENDING_SLURM_STATES | RUNNING_SLURM_STATES | COMPLETED_SLURM_STATES
 
     def __init__(
         self,
@@ -59,6 +60,7 @@ class _BaseWorker:
         loading_files: list[str],
         calculation_name: str,
         local_path: str,
+        force_restart: bool = False,
     ):
         """
         Initializes shared worker state, paths and execution metadata.
@@ -71,6 +73,7 @@ class _BaseWorker:
             loading_files (list[str]): relative paths that should be copied after the calculation finishes.
             calculation_name (str): unique calculation folder name.
             local_path (str): root directory for locally stored copied outputs.
+            force_restart (bool, optional): ignore prior-completion detection and launch a fresh attempt.
         """
         
         self._cmd = cmd
@@ -80,6 +83,7 @@ class _BaseWorker:
         self._loading_files = loading_files
         self._calculation_name = calculation_name
         self._local_result_path = os.path.join(local_path, calculation_name)
+        self._force_restart = force_restart
 
         self._started = False
         self._jobid = None
@@ -341,8 +345,9 @@ class _BaseWorker:
         """
         
         logger.debug("Preparing worker workspace for %s.", self._calculation_name)
-        if not self._check_calculation():
+        if self._force_restart or not self._check_calculation():
             self._prepare_workspace()
+            self._clear_completion_marker()
             self._prepare_inputs()
             self._launch_nonblocking()
             self._started = True
@@ -444,6 +449,11 @@ class _BaseWorker:
             Raise:
                 NotImplementedError: if the concrete worker does not implement workspace preparation.
         """
+        raise NotImplementedError
+
+    def _clear_completion_marker(self):
+        """Removes the CSSlib exit marker before a fresh calculation attempt."""
+
         raise NotImplementedError
 
     def _launch_nonblocking(self):
@@ -610,6 +620,7 @@ class Worker(_BaseWorker):
         calculation_name: str,
         work_root: str,
         local_path: str,
+        force_restart: bool = False,
     ):
         """
         Initializes local worker paths and state for one calculation.
@@ -623,9 +634,10 @@ class Worker(_BaseWorker):
             calculation_name (str): unique calculation folder name.
             work_root (str): root directory where the calculation working directory will be created.
             local_path (str): root directory for copied outputs.
+            force_restart (bool, optional): starts a fresh attempt even when previous output files exist.
         """
         
-        super().__init__(cmd, inputs, parser, structure, loading_files, calculation_name, local_path)
+        super().__init__(cmd, inputs, parser, structure, loading_files, calculation_name, local_path, force_restart=force_restart)
         self._work_path = os.path.join(work_root, calculation_name)
         self._stdout_path = os.path.join(self._work_path, self._cmd.output)
         self._stderr_path = os.path.join(self._work_path, self._cmd.error)
@@ -637,6 +649,13 @@ class Worker(_BaseWorker):
         
         os.makedirs(self._work_path, exist_ok=True)
         os.makedirs(self._local_result_path, exist_ok=True)
+
+    def _clear_completion_marker(self):
+        exitcode_path = os.path.join(self._work_path, self._exitcode_filename)
+        try:
+            os.remove(exitcode_path)
+        except FileNotFoundError:
+            pass
 
     def _check_calculation(self) -> bool:
         """
@@ -740,6 +759,8 @@ class Worker(_BaseWorker):
                 JobInspection: consolidated inspection result derived from the provided SLURM states.
         """
         
+        if any(state in self.CANCELLED_SLURM_STATES for state in states):
+            return JobInspection(JobState.CANCELLED, f"SLURM job {self._jobid} was cancelled.")
         if any(state in self.FAILED_SLURM_STATES for state in states):
             return JobInspection(JobState.FAILED, self._read_job_streams_for_error() or f"SLURM job {self._jobid} failed with state: {', '.join(states)}.")
         if any(state in self.PENDING_SLURM_STATES for state in states):
@@ -927,6 +948,7 @@ class RemoteWorker(_BaseWorker):
         remote_root: str,
         local_path: str,
         connection_owner: Any | None = None,
+        force_restart: bool = False,
     ):
         """
         Initializes remote worker paths, staging directories and connection handles.
@@ -946,9 +968,10 @@ class RemoteWorker(_BaseWorker):
             local_path (str): root directory for copied outputs and local staging.
             connection_owner (object, optional): remote connection wrapper capable of refreshing SSH and file-sharing clients.
             Defaults to None.
+            force_restart (bool, optional): starts a fresh attempt even when the remote work directory exists.
         """
         
-        super().__init__(cmd, inputs, parser, structure, loading_files, calculation_name, local_path)
+        super().__init__(cmd, inputs, parser, structure, loading_files, calculation_name, local_path, force_restart=force_restart)
         self._connection_owner = connection_owner
         self._ssh = ssh
         self._file_sharing = file_sharing
@@ -966,6 +989,12 @@ class RemoteWorker(_BaseWorker):
         
         os.makedirs(self._staging_path, exist_ok=True)
         os.makedirs(self._local_result_path, exist_ok=True)
+
+    def _clear_completion_marker(self):
+        marker_path = posixpath.join(self._remote_path, self._exitcode_filename)
+        _, stderr, returncode = self._exec_remote(f"rm -f {shlex.quote(marker_path)}")
+        if returncode != 0:
+            raise RuntimeError(stderr or f"Unable to clear stale completion marker: {marker_path}")
 
     def _check_calculation(self) -> bool:
         """
@@ -1197,6 +1226,8 @@ class RemoteWorker(_BaseWorker):
                 JobInspection: consolidated inspection result derived from the provided SLURM states.
         """
         
+        if any(state in self.CANCELLED_SLURM_STATES for state in states):
+            return JobInspection(JobState.CANCELLED, f"Remote SLURM job {self._jobid} was cancelled.")
         if any(state in self.FAILED_SLURM_STATES for state in states):
             return JobInspection(JobState.FAILED, f"Remote SLURM job {self._jobid} failed with state: {', '.join(states)}.")
         if any(state in self.PENDING_SLURM_STATES for state in states):

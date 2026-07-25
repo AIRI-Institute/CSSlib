@@ -74,10 +74,11 @@ class RemoteConnection:
 
         self.connection_status = ConnectionStatus.NONINITIALIZED
         self.has_slurm = False
-        while (self.connection_status != ConnectionStatus.CONNECTED and self.__configuration.connection_attempts != 0):
+        attempts_remaining = self.__configuration.connection_attempts
+        while self.connection_status != ConnectionStatus.CONNECTED and attempts_remaining != 0:
             logger.info("Trying to connect to %s:%s as %s.", self.__configuration.server_ip, self.__configuration.port, self.__configuration.username)
             self.connect()
-            self.__configuration.connection_attempts -= 1
+            attempts_remaining -= 1
 
     def connect(self):
         """

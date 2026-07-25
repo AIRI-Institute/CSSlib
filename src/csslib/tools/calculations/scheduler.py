@@ -367,31 +367,22 @@ class Scheduler:
                 candidates.append(max(available_by_nodes, 0))
             if not candidates:
                 return Scheduler.SLURM_ACCOUNTING_NONE_MAX_SUBMIT
+            # A measured zero is authoritative; only missing measurements use the fallback above.
             available_workers = max(min(candidates), 0)
             logger.info("Estimated %d active SLURM workers for %s in accounting_storage/none mode.", available_workers, server)
-            if not available_workers:
-                available_workers = Scheduler.SLURM_ACCOUNTING_NONE_MAX_SUBMIT if Scheduler.SLURM_ACCOUNTING_NONE_MAX_SUBMIT < self.__structures_number else self.__structures_number
-                logger.info("Setting up %s workers according to maximal submit opportunities.", available_workers)
             return available_workers
 
         active_jobs = self.__get_active_slurm_jobs(server, partition)
         available_by_submit = max(max_submit - active_jobs, 0)
 
-        candidates = []
-        submit_limit_looks_reliable = accounting_storage_none or raw_max_submit is None or raw_max_submit > 1
-        if submit_limit_looks_reliable:
-            candidates.append(available_by_submit)
+        # Any parsed MaxSubmit value, including one or zero, is a real quota.
+        candidates = [available_by_submit]
         if available_by_cpus is not None:
             candidates.append(max(available_by_cpus, 0))
         if available_by_nodes is not None:
             candidates.append(max(available_by_nodes, 0))
-        if not candidates:
-            candidates.append(available_by_submit)
         available_workers = max(min(candidates), 0)
         logger.info("Estimated %d active SLURM workers for %s.", available_workers, server)
-        if not available_workers:
-            available_workers = Scheduler.SLURM_ACCOUNTING_NONE_MAX_SUBMIT if Scheduler.SLURM_ACCOUNTING_NONE_MAX_SUBMIT < self.__structures_number else self.__structures_number
-            logger.info("Setting up %s workers according to maximal submit opportunities.", available_workers)
         return available_workers
 
     @staticmethod

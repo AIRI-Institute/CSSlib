@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from decimal import Decimal
+from pathlib import PurePosixPath
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -38,11 +39,16 @@ class CSSGenerationRequest(StrictModel):
     workdir: str = Field(min_length=1)
     cif_path: str = Field(min_length=1)
     result_name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
-    supercell: str = Field(pattern=r"^[1-9]\d*x[1-9]\d*x[1-9]\d*$")
+    supercell: str = Field(max_length=32, pattern=r"^[1-9]\d*x[1-9]\d*x[1-9]\d*$")
     substitutions: list[SubstitutionRequest] = Field(min_length=1)
     fictive_atoms: list[str]
     symmetry_tolerance: float = Field(gt=0)
     num_workers: int = Field(gt=0)
+    constraint_mode: Literal["none", "enforce"]
+    oxidation_states: dict[str, Decimal] | None = None
+    target_net_charge: Decimal | None = None
+    charge_tolerance: Decimal = Field(default=Decimal("1e-8"), ge=0)
+    allowed_final_compositions: list[dict[str, int]] | None = None
 
     @field_validator("fictive_atoms")
     @classmethod
@@ -64,7 +70,49 @@ class CSSGenerationRequest(StrictModel):
         if coupled:
             names = ", ".join(sorted(coupled))
             raise ValueError(f"coupled substitutions are not supported; species are both source and target: {names}")
+        charge_fields = (self.oxidation_states, self.target_net_charge)
+        if (charge_fields[0] is None) != (charge_fields[1] is None):
+            raise ValueError("oxidation_states and target_net_charge must be provided together")
+        if self.constraint_mode == "none":
+            if self.oxidation_states is not None or self.allowed_final_compositions is not None:
+                raise ValueError("scientific constraints must be omitted when constraint_mode is 'none'")
+        elif self.oxidation_states is None and self.allowed_final_compositions is None:
+            raise ValueError(
+                "constraint_mode 'enforce' requires charge-balance fields or allowed_final_compositions"
+            )
+        if self.oxidation_states is not None:
+            if not self.oxidation_states or any(not name for name in self.oxidation_states):
+                raise ValueError("oxidation_states must contain non-empty species names")
+            if any(not value.is_finite() for value in self.oxidation_states.values()):
+                raise ValueError("oxidation_states must contain only finite values")
+            if self.target_net_charge is None or not self.target_net_charge.is_finite():
+                raise ValueError("target_net_charge must be finite")
+        if not self.charge_tolerance.is_finite():
+            raise ValueError("charge_tolerance must be finite")
+        if self.allowed_final_compositions is not None:
+            if not self.allowed_final_compositions:
+                raise ValueError("allowed_final_compositions must not be empty")
+            normalized = []
+            for composition in self.allowed_final_compositions:
+                if not composition or any(not name for name in composition):
+                    raise ValueError("each allowed final composition must contain non-empty species names")
+                if any(count < 0 for count in composition.values()):
+                    raise ValueError("allowed final atom counts must be non-negative")
+                normalized.append(tuple(sorted((name, count) for name, count in composition.items() if count)))
+            if len(set(normalized)) != len(normalized):
+                raise ValueError("allowed_final_compositions must not contain duplicates")
         return self
+
+
+class StructureDownloadRequest(StrictModel):
+    """A fixed-provider structure acquisition request with an explicit cache."""
+
+    provider: Literal["materials_project", "aflow"]
+    material_id: str = Field(min_length=1)
+    output_path: str = Field(min_length=1)
+    cache_dir: str = Field(min_length=1)
+    refresh_cache: bool = False
+    overwrite_output: bool = False
 
 
 class SymmetrySelection(StrictModel):
@@ -89,6 +137,7 @@ class CommandRequest(StrictModel):
     launcher: Literal["mpi", "slurm"]
     binary: str = Field(min_length=1)
     prefix: str | None = None
+    mpi_prefix: str = "mpirun"
     cores_number: int | None = Field(default=None, gt=0)
     partition: str | None = None
     nodes: int | None = Field(default=None, gt=0)
@@ -98,11 +147,20 @@ class CommandRequest(StrictModel):
     time_limit: str | None = None
     exclude_nodes: str | None = None
 
-    @field_validator("binary", "partition", "memory", "time_limit", "exclude_nodes")
+    @field_validator("binary")
+    @classmethod
+    def validate_binary_token(cls, value: str) -> str:
+        if not re.fullmatch(r"[A-Za-z0-9_./:+-]+", value):
+            raise ValueError(
+                "binary must be a literal executable name/path using only letters, digits, _, ., /, :, +, or -"
+            )
+        return value
+
+    @field_validator("prefix", "mpi_prefix", "partition", "memory", "time_limit", "exclude_nodes")
     @classmethod
     def reject_shell_metacharacters(cls, value: str | None) -> str | None:
-        if value is not None and re.search(r"[\s;&|`$<>()'\"\r\n]", value):
-            raise ValueError("whitespace and shell metacharacters are not allowed in command fields")
+        if value is not None and re.search(r"[\s;&|`$<>()'\"\r\n*?{}\\~#]", value):
+            raise ValueError("whitespace, globbing and shell metacharacters are not allowed in command fields")
         return value
 
     @model_validator(mode="after")
@@ -127,8 +185,13 @@ class CommandRequest(StrictModel):
             ]
             if missing:
                 raise ValueError(f"SLURM requires explicit fields: {', '.join(missing)}")
-            if self.prefix is not None and self.prefix not in {"sbatch", "bash"}:
+            if self.prefix is not None and self.prefix not in {"sbatch", "srun"}:
                 raise ValueError("unsupported SLURM prefix")
+            if self.mpi_prefix not in {
+                "mpi", "mpirun", "mpirun.mpich", "mpirun.openmpi", "mpiexec",
+                "mpiexec.hydra", "mpiexec.mpich", "mpiexec.openmpi",
+            }:
+                raise ValueError("unsupported SLURM MPI prefix")
         return self
 
 
@@ -147,6 +210,8 @@ class RemoteTarget(StrictModel):
     def validate_auth(self):
         if self.auth_mode == "key_file" and self.key_filename is None:
             raise ValueError("key_filename is required for key_file authentication")
+        if self.auth_mode != "key_file" and self.key_filename is not None:
+            raise ValueError("key_filename is only valid with key_file authentication")
         if self.auth_mode == "password_env" and self.password_env is None:
             raise ValueError("password_env is required for password_env authentication")
         if self.auth_mode != "password_env" and self.password_env is not None:
@@ -166,6 +231,7 @@ class CalculationRequest(StrictModel):
     input_paths: list[str] = Field(min_length=1)
     command: CommandRequest
     max_workers: int = Field(gt=0)
+    minimum_free_disk_bytes: int = Field(default=1024**3, ge=0)
     target_mode: Literal["local", "remote"]
     remote: RemoteTarget | None = None
     loading_files: list[str] | None = None
@@ -183,4 +249,13 @@ class CalculationRequest(StrictModel):
             raise ValueError("POTCAR options are only valid for VASP")
         if self.assemble_potcar and self.potcar_dir is None:
             raise ValueError("potcar_dir is required when assemble_potcar is true")
+        if not self.assemble_potcar and (self.potcar_dir is not None or self.potcar_map is not None):
+            raise ValueError("potcar_dir and potcar_map are only valid when assemble_potcar is true")
+        if self.potcar_map is not None:
+            for species, value in self.potcar_map.items():
+                if not species or not value:
+                    raise ValueError("potcar_map keys and values must be non-empty")
+                pure = PurePosixPath(value.replace("\\", "/"))
+                if pure.is_absolute() or ".." in pure.parts or re.match(r"^[A-Za-z]:", value):
+                    raise ValueError("potcar_map values must be relative paths inside potcar_dir")
         return self

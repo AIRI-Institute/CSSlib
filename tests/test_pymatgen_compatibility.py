@@ -133,7 +133,7 @@ class PymatgenCompatibilityTests(unittest.TestCase):
 
 
 class DependencyLayoutTests(unittest.TestCase):
-    def test_tutorial_dependencies_are_not_runtime_dependencies(self):
+    def test_optional_dependencies_are_not_runtime_dependencies(self):
         project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))[
             "project"
         ]
@@ -141,6 +141,10 @@ class DependencyLayoutTests(unittest.TestCase):
         tutorial = {
             item.split(">=")[0].lower()
             for item in project["optional-dependencies"]["tutorial"]
+        }
+        sources = {
+            item.split(">=")[0].lower()
+            for item in project["optional-dependencies"]["sources"]
         }
 
         self.assertTrue({"graphviz", "ipykernel", "jupyterlab"} <= tutorial)
@@ -153,10 +157,12 @@ class DependencyLayoutTests(unittest.TestCase):
                 "plotly",
                 "pymatgen",
                 "pymatgen-analysis-defects",
-                "scipy",
+                "mp-api",
             }.isdisjoint(runtime)
         )
+        self.assertEqual(sources, {"mp-api"})
         self.assertIn("pymatgen-core", runtime)
+        self.assertIn("scipy", runtime)
 
 
 if __name__ == "__main__":
