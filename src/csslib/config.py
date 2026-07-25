@@ -7,7 +7,7 @@ __all__ = [
 ]
 
 from csslib.logging_ import get_config_logger
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 logger = get_config_logger()
 
@@ -29,15 +29,30 @@ class Substitution(BaseModel):
             labels_to_substitute (list[str]): labels of chemical elements that must be replaced.
     """
     model_config = ConfigDict(extra="forbid")
-    specie_to_substitute: str
-    substitute_with: str
-    substitution_low_limit: float
-    substitution_high_limit: float
+    specie_to_substitute: str = Field(min_length=1)
+    substitute_with: str = Field(min_length=1)
+    substitution_low_limit: float = Field(ge=0.0, le=1.0)
+    substitution_high_limit: float = Field(ge=0.0, le=1.0)
     substitution_low_limit_natoms: int | None = None
     substitution_high_limit_natoms: int | None = None
+    substitution_allowed_natoms: list[int] | None = None
     indices_to_substitute: list[int] | None = None
     substitute_with_labels: list[str] | None = None
     labels_to_substitute: list[str] | None = None
+
+    @model_validator(mode="after")
+    def validate_limits(self):
+        if self.substitution_high_limit < self.substitution_low_limit:
+            raise ValueError("substitution_high_limit must be greater than or equal to substitution_low_limit")
+        if self.specie_to_substitute == self.substitute_with:
+            raise ValueError("specie_to_substitute and substitute_with must be different")
+        if self.substitution_allowed_natoms is not None:
+            if not self.substitution_allowed_natoms:
+                raise ValueError("substitution_allowed_natoms must not be empty")
+            if any(value < 0 for value in self.substitution_allowed_natoms):
+                raise ValueError("substitution_allowed_natoms must contain only non-negative integers")
+            self.substitution_allowed_natoms = sorted(set(self.substitution_allowed_natoms))
+        return self
 
     def __repr__(self):
         message = '\n    Substitution(\n'
@@ -64,11 +79,12 @@ class Config(BaseModel):
             substitution (list[Substitutions], optional): list of required substitutions for the system.
     """
     model_config = ConfigDict(extra="forbid")
-    result_dir: str
-    structure_filename: str
-    supercell: str = "1x1x1"
-    num_workers: int = 1
-    fictive_atoms: list
+    result_dir: str = Field(min_length=1)
+    structure_filename: str = Field(min_length=1)
+    supercell: str = Field(default="1x1x1", pattern=r"^[1-9]\d*x[1-9]\d*x[1-9]\d*$")
+    num_workers: int = Field(default=1, gt=0)
+    fictive_atoms: list[str]
+    symmetry_tolerance: float = Field(default=0.7, gt=0.0)
     substitution: list[Substitution] | None = None
     
     @classmethod
@@ -84,6 +100,7 @@ class Config(BaseModel):
         message += f'  supercell="{self.supercell}",\n'
         message += f'  num_workers={self.num_workers},\n'
         message += f'  fictive_atoms={self.fictive_atoms},\n'
+        message += f'  symmetry_tolerance={self.symmetry_tolerance},\n'
         message += f'  substitution=['
         if self.substitution is not None:
             for indx, subst in enumerate(self.substitution):
@@ -109,6 +126,7 @@ def get_available_config_fields():
     message += '  - "supercell" - system replication numbers in the following format: "2x1x1", "2x2x1", ... (optional, default value - "1x1x1")\n'
     message += '  - "num_workers" - number of parallel processes (optional, default value - 1)\n'
     message += '  - "fictive_atoms" - list with fictive atom names. Must be filled. If there are no one fictive atom type in the system fictive_atoms should be [] (mandatory)\n'
+    message += '  - "symmetry_tolerance" - tolerance passed to Supercell for symmetry merging (optional, default value - 0.7)\n'
     message += '  - "substitution" - list of required substitutions for the system (optional). The field has the following subfields:\n'
     message += '    - "specie_to_substitute" - string with a chemical element which should be replaced (mandatory)\n'
     message += '    - "substitute_with" - string with with a chemical element that will replace the original chemical element (mandatory)\n'
@@ -117,6 +135,7 @@ def get_available_config_fields():
     message += '    Internal parameters:\n'
     message += '    - "substitution_low_limit_natoms"\n'
     message += '    - "substitution_high_limit_natoms"\n'
+    message += '    - "substitution_allowed_natoms"\n'
     message += '    - "indices_to_substitute"\n'
     message += '    - "substitute_with_labels"\n'
     message += '    - "labels_to_substitute"\n'
@@ -135,6 +154,7 @@ def get_example_config():
   "supercell": "1x1x1",
   "num_workers":  1,
   "fictive_atoms": ['X', 'N'],
+  "symmetry_tolerance": 0.7,
   "substitution": [
     {
       "specie_to_substitute": "X",

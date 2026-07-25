@@ -36,7 +36,10 @@ class Scheduler:
         """
         self.__cmd = cmd
         self.__structures_number = structures_number
-        self.__max_workers = {workers if workers is not None else self.__structures_number for workers in max_workers}
+        self.__max_workers = {
+            server: workers if workers is not None else self.__structures_number
+            for server, workers in max_workers.items()
+        }
         self.__use_local = use_local
         self.__local_has_slurm = False
 

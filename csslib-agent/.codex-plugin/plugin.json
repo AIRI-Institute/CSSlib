@@ -1,0 +1,26 @@
+{
+  "name": "csslib-agent",
+  "version": "0.1.0",
+  "description": "Safety-gated CSS generation, dataset selection, and local or remote calculations with CSSlib.",
+  "author": {
+    "name": "AIRI Institute"
+  },
+  "repository": "https://github.com/AIRI-Institute/CSSlib",
+  "license": "MIT",
+  "keywords": ["materials-science", "crystals", "css", "vasp", "quantum-espresso"],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "CSSlib Agent",
+    "shortDescription": "Plan and run validated CSSlib workflows.",
+    "longDescription": "Inspect CIF files, estimate configuration-space size, generate CSS structures, select datasets, and launch safety-gated local or remote calculations.",
+    "developerName": "AIRI Institute",
+    "category": "Developer Tools",
+    "capabilities": ["Interactive", "Write"],
+    "defaultPrompt": [
+      "Estimate a CSS space from my CIF before generation.",
+      "Build a symmetry-filtered CSS dataset.",
+      "Plan a safe remote VASP calculation."
+    ]
+  },
+  "mcpServers": "./.mcp.json"
+}

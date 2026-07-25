@@ -1,0 +1,4 @@
+interface:
+  display_name: "CSSlib Workflows"
+  short_description: "Safely generate CSS datasets and run calculations"
+  default_prompt: "Plan and run a validated CSSlib workflow."

@@ -168,8 +168,12 @@ class CSS:
                 idx_left = idx_right
                 idx_right += len(set(subst.substitute_with_labels))
                 substitute_with_natoms_sum = sum(substitute_with_natoms[idx_left: idx_right])
-                if (substitute_with_natoms_sum > subst.substitution_high_limit_natoms or
-                        substitute_with_natoms_sum < subst.substitution_low_limit_natoms):
+                allowed_natoms = subst.substitution_allowed_natoms
+                if (allowed_natoms is not None and substitute_with_natoms_sum not in allowed_natoms) or (
+                        allowed_natoms is None and (
+                            substitute_with_natoms_sum > subst.substitution_high_limit_natoms or
+                            substitute_with_natoms_sum < subst.substitution_low_limit_natoms
+                        )):
                     break
             else:
                 substitute_with_natoms_list.append(substitute_with_natoms)
@@ -295,7 +299,7 @@ class CSS:
                       f"-s {self.config.supercell} "\
                       f"-a {os.path.join(self._css_structures_path, css_structures_filename)} "\
                       f"-o {os.path.splitext(css_structures_filename)[0]} "\
-                      f"-t 0.7"
+                      f"-t {self.config.symmetry_tolerance}"
                 for label, natoms in substitution_labels_natoms.items():
                     cmd += f' -p "{label}:p={natoms}"'
                 future = pool.submit(self._supercell_worker, cmd, css_structures_filename)

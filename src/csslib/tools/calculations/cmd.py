@@ -56,7 +56,9 @@ class MPI:
                 str: cmd.
         """
         
-        return self.prefix + f" -np {self.cores_number} " if self.cores_number is not None else " " + self.binary
+        if self.cores_number is None:
+            return self.binary
+        return f"{self.prefix} -np {self.cores_number} {self.binary}"
         
 
 @dataclass

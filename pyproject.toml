@@ -32,6 +32,14 @@ dependencies = [
 requires = ["setuptools>=61.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
+[project.optional-dependencies]
+agent = [
+    "mcp>=1.27,<2",
+]
+
+[project.scripts]
+csslib-agent = "csslib.agent.mcp_server:main"
+
 [dependency-groups]
 espresso = [
     "pymatgen-io-espresso @ git+https://github.com/Griffin-Group/pymatgen-io-espresso",

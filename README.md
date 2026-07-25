@@ -9,6 +9,7 @@ CSSlib is an open-source code for building configuration search space (CSS) of d
 
 ## Table of content
 - [Installation](#installation)
+- [Agent plugin](#agent-plugin)
 - [Contributors](#contributors)
 - [Tutorial](#tutorial)
 - [References & Citing](#references--citing)
@@ -42,6 +43,18 @@ or
 ```sh
 uv sync --group espresso
 ```
+
+## Agent plugin
+
+The project-local [`csslib-agent`](csslib-agent) Codex plugin exposes six MCP tools: CIF inspection, CSS size estimation, guarded CSS generation, dataset selection/do-selection, calculation planning, and guarded local/remote calculation launch.
+
+Install CSSlib with the stable MCP v1 extra before loading the plugin directory in Codex:
+
+```sh
+pip install -e ".[agent]"
+```
+
+CSS generation follows an `estimate_css_space` → `generate_css` gate, and calculations follow a `plan_calculation` → `run_calculation` gate. Remote passwords and private-key passphrases are not accepted as tool arguments; use SSH agent or the documented `CSSLIB_SSH_PASSWORD` / `CSSLIB_SSH_KEY_PASSPHRASE` environment variables instead.
 
 ## Contributors
 - Aleksey Krautsou

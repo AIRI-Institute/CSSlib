@@ -203,7 +203,9 @@ class Calculator:
                 CalculatorError: if local execution is requested but the corresponding local command or worker count is missing.
         """
         
-        if self.__configurations is not None and not isinstance(self.__configurations, list):
+        if self.__configurations is None:
+            self.__configurations = []
+        elif not isinstance(self.__configurations, list):
             self.__configurations = [self.__configurations]
         if not isinstance(self.__cmd, list):
             self.__cmd = [self.__cmd]
